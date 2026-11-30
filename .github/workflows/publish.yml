@@ -107,6 +107,7 @@ jobs:
           set -euo pipefail
 
           REF="${{ github.head_ref || github.ref_name }}"
+          COMMIT="${{ github.event.pull_request.head.sha || github.sha }}"
           ARCH="${{ matrix.arch }}"
 
           REPOSITORY="${{ inputs.propagator_repo }}"
@@ -164,6 +165,25 @@ jobs:
               exit 1
             fi
           done
+
+          # An alpha build is also stored under its commit, so a deploy can pin it.
+          if [ -n "$BUILD" ]; then
+            COMMIT_URL="$(
+              curl -sS --fail -X POST \
+                "${CEDANA_URL}/plugins/upload/${FILE}" \
+                -H "Authorization: Bearer $CEDANA_AUTH_TOKEN" \
+                -H "Content-Type: application/json" \
+                -d "{\"repository\":\"${REPOSITORY}\",\"version\":\"${COMMIT}\",\"arch\":\"${ARCH}\",\"build\":\"${BUILD}\",\"checksum\":\"${CHECKSUM}\"}" \
+                | jq -r '.version_upload_url'
+            )"
+            test -n "$COMMIT_URL" && [ "$COMMIT_URL" != "null" ]
+            curl -sS --fail --retry 4 --retry-all-errors -X PUT "$COMMIT_URL" \
+              -H "Content-Type: application/octet-stream" \
+              -H "x-amz-meta-version: ${COMMIT}" \
+              -H "x-amz-checksum-crc32: ${CHECKSUM}" \
+              -H "x-amz-sdk-checksum-algorithm: CRC32" \
+              --upload-file "$FILE"
+          fi
 
   post-summary:
     name: Post Summary
