@@ -1121,3 +1121,56 @@ mod memory_limit {
         Test::new().run()
     }
 }
+
+// The pipes hold references to the memory of the application. It may change once CRIU lets the
+// application run, or kills it, so CRIU must know when all of it is read.
+mod wait_until_read {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn test() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let images_dir = temp_dir.path().to_path_buf();
+        let (progress_r, progress_w) = new_pipe();
+        let (shards_r, shards_w): (Vec<UnixPipe>, Vec<UnixPipe>) = (0..4).map(|_| new_pipe()).unzip();
+        let capture_thread = {
+            let images_dir = images_dir.clone();
+            thread::spawn(move || capture(&images_dir, progress_w, shards_w, Vec::new()))
+        };
+        assert_eq!(read_line(&mut BufReader::new(progress_r.try_clone()?))?, "socket-init");
+
+        // An engine, which has a connection of its own and stays connected
+        let mut engine = Criu::connect(images_dir.join("streamer-capture.sock"))?;
+        let engine_file = engine.write_img_file("engine.img")?;
+
+        let mut criu = Criu::connect(images_dir.join("streamer-capture.sock"))?;
+        let mut memory = vec![1u8; 16 * *PAGE_SIZE];
+        criu.write_img_file("pages-1.img")?.vmsplice_all(&memory)?;
+        let mut done = criu.finish_and_wait()?;
+
+        // Nothing has read the shards yet
+        done.set_read_timeout(Some(Duration::from_millis(300)))?;
+        assert_eq!(done.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        let readers: Vec<_> = shards_r.into_iter().map(|mut shard| {
+            thread::spawn(move || {
+                let mut data = Vec::new();
+                shard.read_to_end(&mut data).expect("could not read a shard");
+                data
+            })
+        }).collect();
+
+        done.set_read_timeout(Some(Duration::from_secs(10)))?;
+        assert_eq!(done.read(&mut [0])?, 0);
+        memory.fill(2); // the application runs on
+
+        drop(engine_file);
+        engine.finish()?;
+        capture_thread.join().unwrap()?;
+        let data: Vec<u8> = readers.into_iter().flat_map(|r| r.join().unwrap()).collect();
+        assert!(data.windows(*PAGE_SIZE).any(|w| w.iter().all(|b| *b == 1)));
+        assert!(!data.windows(*PAGE_SIZE).any(|w| w.iter().all(|b| *b == 2)));
+        Ok(())
+    }
+}

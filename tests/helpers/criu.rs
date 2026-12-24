@@ -71,6 +71,13 @@ impl Criu {
         Ok(())
     }
 
+    /// Says that there are no more files, and returns the connection, which ends once all data of
+    /// the files is read.
+    pub fn finish_and_wait(self) -> Result<UnixStream> {
+        self.socket.shutdown(std::net::Shutdown::Write)?;
+        Ok(self.socket)
+    }
+
     pub fn write_img_file(&mut self, filename: &str) -> Result<UnixPipe> {
         let filename = filename.to_string();
         pb_write(&mut self.socket, &criu::ImgStreamerRequestEntry { filename })?;
