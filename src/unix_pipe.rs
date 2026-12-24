@@ -21,6 +21,7 @@ use nix::{
     sys::stat::{fstat, SFlag},
     fcntl::{fcntl, FcntlArg},
     fcntl::{vmsplice, splice, SpliceFFlags},
+    poll::{poll, PollFd, PollFlags, PollTimeout},
     errno::Errno,
 };
 use crate::util::PAGE_SIZE;
@@ -39,6 +40,7 @@ pub type UnixPipe = fs::File;
 pub trait UnixPipeImpl: Sized {
     fn new(fd: RawFd) -> Result<Self>;
     fn fionread(&self) -> Result<i32>;
+    fn wait_read(&self) -> Result<()>;
     fn set_capacity(&mut self, capacity: i32) -> nix::Result<()>;
     fn increase_capacity(pipes: &mut [Self], max_capacity: i32) -> Result<i32>;
     fn splice_all(&mut self, dst: &mut fs::File, len: usize) -> Result<()>;
@@ -69,6 +71,20 @@ impl UnixPipeImpl for UnixPipe {
             .with_context(|| format!("Failed to get pipe content size via fionread() on fd {}",
                                      self.as_raw_fd()))?;
         Ok(result)
+    }
+
+    /// Of the write end: waits until the reader has read all that is in the pipe.
+    fn wait_read(&self) -> Result<()> {
+        while self.fionread()? > 0 {
+            let mut fds = [PollFd::new(self.as_fd(), PollFlags::empty())];
+            // There is no event for an empty pipe. This returns early if the reader is gone.
+            let gone = match poll(&mut fds, PollTimeout::from(1u8)) {
+                Err(Errno::EINTR) => 0,
+                other => other.context("Failed to poll a pipe")?,
+            };
+            ensure!(gone == 0, "The reader of the pipe on fd {} is gone", self.as_raw_fd());
+        }
+        Ok(())
     }
 
     fn set_capacity(&mut self, capacity: i32) -> nix::Result<()> {

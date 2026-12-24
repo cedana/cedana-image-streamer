@@ -17,7 +17,7 @@
 //  limitations under the License.
 
 use std::{
-    collections::{BinaryHeap},
+    collections::{BinaryHeap, HashMap},
     os::unix::io::AsRawFd,
     io::Write,
     time::Instant,
@@ -59,6 +59,11 @@ use nix::sys::epoll::EpollTimeout;
 // unpredictable data scheduling, we mark each data chunk with a sequence number that is used to
 // reorder the data stream during restore.
 //
+// What moves through the pipes are references to the application's own memory. The client must not
+// let the application run, or kill it (the kernel clears the thread id a thread keeps in memory when
+// it exits), until the shards' readers have read it. To wait for that, the client shuts down its side
+// of the connection once it has closed its files, and we close ours once all their data is read.
+//
 // The shard data streams are comprised of markers followed by an optional data payload. The format
 // of the markers is described in ../proto/image.proto
 
@@ -81,15 +86,29 @@ struct ImageFile {
     pipe: UnixPipe,
     /// Associated filename (e.g., "pages-3.img")
     filename: Rc<str>,
+    /// The client that sends it. None for an external file.
+    client: Option<ClientId>,
 }
 
 impl ImageFile {
-    pub fn new(filename: String, mut pipe: UnixPipe) -> Self {
+    pub fn new(filename: String, mut pipe: UnixPipe, client: Option<ClientId>) -> Self {
         // Try setting the pipe capacity. Failing is okay, it's just for better performance.
         let _ = pipe.set_capacity(CLIENT_PIPE_DESIRED_CAPACITY);
         let filename = Rc::from(filename);
-        Self { pipe, filename }
+        Self { pipe, filename, client }
     }
+}
+
+type ClientId = usize;
+
+/// A client that is connected, or that waits for its data to be read
+#[derive(Default)]
+struct Client {
+    /// Its files that have not reached EOF
+    open_files: usize,
+    /// Its connection, once it sends no more requests. Closing it tells the client that all its
+    /// data is read.
+    waiting: Option<Connection>,
 }
 
 /// A `Shard` is a pipe whose endpoint goes to the upload process (e.g., aws s3)
@@ -310,6 +329,12 @@ impl<'a> ImageSerializer<'a> {
         Ok(!is_eof)
     }
 
+    /// Waits until the shards' readers have read all that was written so far.
+    pub fn wait_read(&self) -> Result<()> {
+        self.small_file_shard.pipe.wait_read()?;
+        self.shards.iter().try_for_each(|shard| shard.pipe.wait_read())
+    }
+
     pub fn write_image_eof(&mut self) -> Result<()> {
         eprintln!("list of files dumped: {:#?}", self.metadata);
         self.write_metadata_to_small_shard()?;
@@ -319,6 +344,20 @@ impl<'a> ImageSerializer<'a> {
     }
 }
 
+
+/// Closes the connection of a client that is done, once all its data is read.
+fn finish_client(
+    clients: &mut HashMap<ClientId, Client>,
+    id: ClientId,
+    img_serializer: &ImageSerializer,
+) -> Result<()> {
+    let client = &clients[&id];
+    if client.waiting.is_some() && client.open_files == 0 {
+        img_serializer.wait_read()?;
+        clients.remove(&id);
+    }
+    Ok(())
+}
 
 /// The description of arguments can be found in main.rs
 pub fn capture(
@@ -343,16 +382,19 @@ pub fn capture(
     // Setup the poller to monitor the server socket and image files' pipes
     enum PollType {
         Listener(Listener),
-        Client(Connection),
+        Client(ClientId, Connection),
         ImageFile(ImageFile),
     }
     let mut poller = Poller::new()?;
     let listener_key = poller.add(listener.as_raw_fd(), PollType::Listener(listener), EpollFlags::EPOLLIN)?;
 
     for (filename, pipe) in ext_file_pipes {
-        let img_file = ImageFile::new(filename, pipe);
+        let img_file = ImageFile::new(filename, pipe, None);
         poller.add(img_file.pipe.as_raw_fd(), PollType::ImageFile(img_file), EpollFlags::EPOLLIN)?;
     }
+
+    let mut clients: HashMap<ClientId, Client> = HashMap::new();
+    let mut num_clients = 0;
 
     // Used to compute transfer speed. But the real start is when we call
     // `notify_checkpoint_start_once()`
@@ -371,10 +413,14 @@ pub fn capture(
         match poll_obj {
             PollType::Listener(listener) => { // New connection waiting, accept it
                 let conn = listener.accept()?;
-                poller.add(conn.as_raw_fd(), PollType::Client(conn), EpollFlags::EPOLLIN)?;
+                let id = num_clients;
+                num_clients += 1;
+                clients.insert(id, Client::default());
+                poller.add(conn.as_raw_fd(), PollType::Client(id, conn), EpollFlags::EPOLLIN)?;
             }
-            PollType::Client(client) => {
-                match client.read_next_file_request()? {
+            PollType::Client(id, conn) => {
+                let id = *id;
+                match conn.read_next_file_request()? {
                     Some(ref filename) if filename == "stop-listener" => {
                         // Stop accepting any new connections. Pending files will still be
                         // processed.
@@ -393,15 +439,19 @@ pub fn capture(
                             });
                         }
 
-                        let pipe = client.recv_pipe()?;
-                        let img_file = ImageFile::new(filename, pipe);
+                        let pipe = conn.recv_pipe()?;
+                        let img_file = ImageFile::new(filename, pipe, Some(id));
+                        clients.get_mut(&id).unwrap().open_files += 1;
                         poller.add(img_file.pipe.as_raw_fd(), PollType::ImageFile(img_file),
                                    EpollFlags::EPOLLIN)?;
                     }
                     None => {
-                        // We are done receiving file requests. We can close the socket.
-                        // However, other files may still be transferring data.
-                        poller.remove(poll_key)?;
+                        // We are done receiving file requests. However, files may still be
+                        // transferring data, and the client may be waiting for them.
+                        if let PollType::Client(_, conn) = poller.remove(poll_key)? {
+                            clients.get_mut(&id).unwrap().waiting = Some(conn);
+                        }
+                        finish_client(&mut clients, id, &img_serializer)?;
                     }
                 }
             }
@@ -409,7 +459,12 @@ pub fn capture(
                 if !img_serializer.drain_img_file(img_file)? {
                     // EOF of the image file is reached. Note that the image file pipe file
                     // descriptor is closed automatically as it is owned by the poller.
+                    let client = img_file.client;
                     poller.remove(poll_key)?;
+                    if let Some(id) = client {
+                        clients.get_mut(&id).unwrap().open_files -= 1;
+                        finish_client(&mut clients, id, &img_serializer)?;
+                    }
                 }
             }
         }
