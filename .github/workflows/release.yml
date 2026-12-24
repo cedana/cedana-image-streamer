@@ -1,6 +1,6 @@
 name: Release
 
-# Tags only publish to the alpha channel (propagator cedana-image-streamer-alpha) at version = tag.
+# Tags only publish to the alpha channel (the registry's alpha build) at version = tag.
 # cedana-marshal's release suite tests these exact artifacts, and its release-publish promotes them
 # to the release channel, moves latest and creates the GitHub release.
 
@@ -23,11 +23,6 @@ on:
         description: "Run build with debugging enabled"
         required: false
         default: false
-      debug_publish:
-        type: boolean
-        description: "Run publish with debugging enabled"
-        required: false
-        default: false
 
 concurrency:
   group: cedana-image-streamer-release-${{ github.ref }}
@@ -47,7 +42,5 @@ jobs:
     needs: build
     secrets: inherit
     with:
-      debug: ${{ startsWith(github.event_name, 'workflow') && inputs.debug_publish }}
-      propagator: true
-      propagator_repo: cedana-image-streamer-alpha
-      post_summary: false
+      registry: true
+      registry_build: alpha

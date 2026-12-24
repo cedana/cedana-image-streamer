@@ -19,11 +19,6 @@ on:
         description: Run build with debugging enabled
         required: false
         default: false
-      debug_publish:
-        type: boolean
-        description: Run publish with debugging enabled
-        required: false
-        default: false
 
 concurrency:
   group: pr-${{ github.event.pull_request.number }}
@@ -65,7 +60,5 @@ jobs:
     needs: build
     secrets: inherit
     with:
-      debug: ${{ startsWith(github.event_name, 'workflow') && inputs.debug_publish }}
-      propagator: true
-      propagator_repo: cedana-image-streamer-alpha
-      post_summary: false
+      registry: true
+      registry_build: alpha
